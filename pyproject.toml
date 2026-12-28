@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wayland-agent-sandbox"
+version = "0.1.0"
+description = "Isolated nested Sway Wayland compositor, virtual input, background capture, and PipeWire audio routing for desktop AI agents."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [
+    {name = "calebhat"},
+]
+keywords = ["wayland", "sway", "hyprland", "pipewire", "ai-agents", "sandbox", "automation", "gui"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Desktop Environment",
+    "Topic :: System :: Systems Administration",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+wayland-sandbox = "wayland_agent_sandbox.sandbox:main"
+wayland-audio-route = "wayland_agent_sandbox.audio_route:main"
+wayland-sandbox-gui = "wayland_agent_sandbox.gui_input:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
