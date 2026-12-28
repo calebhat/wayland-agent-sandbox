@@ -520,3 +520,43 @@ def test_gui_screenshot_click_and_key_mocked(tmp_path: Path) -> None:
         assert key_res["ok"] is True
         assert key_res["backend"] == "wtype"
         assert wtype_calls[0] == ["wtype", "-M", "ctrl", "-k", "s", "-m", "ctrl"]
+
+
+def test_headless_bwrap_alt_drag_focus_bridge_and_ocr(tmp_path: Path) -> None:
+    cfg = sandbox.generate_sway_config(headless=True, width=1600, height=900)
+    assert "floating_modifier none" in cfg
+    assert "output HEADLESS-1 resolution 1600x900" in cfg
+
+    bwrap_cmd = sandbox.build_bwrap_cmd(
+        "myapp --demo",
+        sandbox_home=tmp_path / "fake-home",
+        tmpfs_paths=("/opt/audio-blocked",),
+        env_overrides={"APP_MODE": "sandbox"},
+    )
+    assert bwrap_cmd[0] == "bwrap"
+    assert "--tmpfs" in bwrap_cmd and "/opt/audio-blocked" in bwrap_cmd
+    assert bwrap_cmd[-2:] == ["myapp", "--demo"]
+
+    fb = sandbox.write_focus_bridge_script(tmp_path / "st")
+    assert fb.is_file() and os.access(fb, os.X_OK)
+    assert "XSetInputFocus" in fb.read_text(encoding="utf-8")
+
+    # UInputPointer coordinate scaling helper
+    assert gui_input.UInputPointer.scale_abs(0, 1920) == 0
+    assert gui_input.UInputPointer.scale_abs(1919, 1920) == 65535
+
+    # OCR TSV parser + CLI parser
+    tsv = (
+        "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+        "5\t1\t1\t1\t1\t1\t100\t40\t60\t20\t92.5\tPlay\n"
+        "5\t1\t1\t1\t1\t2\t170\t40\t50\t20\t88.0\tStop\n"
+        "5\t1\t1\t1\t1\t3\t230\t40\t30\t20\t10.0\tnoise\n"
+    )
+    lines, words = gui_input.parse_tesseract_tsv(tsv, offset_x=10, offset_y=20, scale=2, min_conf=25.0)
+    assert lines == ["Play Stop"]
+    assert len(words) == 2
+    assert words[0]["text"] == "Play"
+    assert words[0]["box"] == [60, 40, 30, 10]
+
+    ocr_args = gui_input.build_parser().parse_args(["ocr", "--crop", "10,20,300,100", "--psm", "7"])
+    assert (ocr_args.subcommand, ocr_args.crop, ocr_args.psm) == ("ocr", "10,20,300,100", 7)

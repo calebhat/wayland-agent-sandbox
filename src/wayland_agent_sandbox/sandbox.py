@@ -54,8 +54,11 @@ def generate_sway_config(
     width: int | None = None,
     height: int | None = None,
     float_patterns: list[str] | tuple[str, ...] | None = None,
+    *,
+    headless: bool = False,
+    preserve_alt_drag: bool = True,
 ) -> str:
-    """Generate a clean nested Sway configuration string."""
+    """Generate a clean nested (or offscreen headless) Sway configuration string."""
     lines: list[str] = [
         "default_border none",
         "default_floating_border none",
@@ -66,8 +69,14 @@ def generate_sway_config(
         "input type:pointer accel_profile flat",
         "input type:pointer pointer_accel 0",
     ]
-    if width and height and width > 0 and height > 0:
-        lines.append(f"output WL-1 resolution {int(width)}x{int(height)}")
+    if preserve_alt_drag:
+        # Never intercept Alt+Click/Drag (Mod1) — creative apps & DAWs use Alt+Drag for fine edits!
+        lines.append("floating_modifier none")
+    output_name = "HEADLESS-1" if headless else "WL-1"
+    eff_w = width if (width and width > 0) else (1920 if headless else None)
+    eff_h = height if (height and height > 0) else (1080 if headless else None)
+    if eff_w and eff_h:
+        lines.append(f"output {output_name} resolution {int(eff_w)}x{int(eff_h)}")
     if kb_layout:
         lines.append(f'input type:keyboard xkb_layout "{kb_layout}"')
     if kb_variant:
@@ -95,6 +104,142 @@ def generate_sway_config(
 
     lines.append("")
     return "\n".join(lines)
+
+
+def build_bwrap_cmd(
+    command: str | list[str],
+    *,
+    sandbox_home: str | Path,
+    extra_ro_binds: tuple[tuple[str, str], ...] = (),
+    tmpfs_paths: tuple[str, ...] = (),
+    env_overrides: dict[str, str] | None = None,
+    die_with_parent: bool = True,
+) -> list[str]:
+    """Build a generic bubblewrap (`bwrap`) command with an isolated HOME and optional tmpfs mounts."""
+    home_path = str(Path(sandbox_home).expanduser().resolve())
+    real_home = str(Path.home())
+    args: list[str] = [
+        "bwrap",
+        "--bind",
+        "/",
+        "/",
+        "--dev-bind",
+        "/dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--bind",
+        home_path,
+        real_home,
+    ]
+    if die_with_parent:
+        args.append("--die-with-parent")
+    for src, dst in extra_ro_binds:
+        args.extend(["--ro-bind", str(src), str(dst)])
+    for tpath in tmpfs_paths:
+        args.extend(["--tmpfs", str(tpath)])
+    if env_overrides:
+        for k, v in env_overrides.items():
+            args.extend(["--setenv", str(k), str(v)])
+    args.append("--")
+    if isinstance(command, str):
+        args.extend(shlex.split(command))
+    else:
+        args.extend(str(tok) for tok in command)
+    return args
+
+
+def generate_focus_bridge_script() -> str:
+    """Generate a lightweight XWayland focus bridge that keeps X11 child windows synced with Sway focus."""
+    return '''#!/usr/bin/env python3
+"""Keep XWayland X11 input focus synchronized with Sway window focus events."""
+
+import ctypes
+import json
+import os
+import subprocess
+import sys
+import time
+
+
+class _XWindowAttributes(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_int), ("y", ctypes.c_int),
+        ("width", ctypes.c_int), ("height", ctypes.c_int),
+        ("border_width", ctypes.c_int), ("depth", ctypes.c_int),
+        ("visual", ctypes.c_void_p), ("root", ctypes.c_ulong),
+        ("c_class", ctypes.c_int), ("bit_gravity", ctypes.c_int),
+        ("win_gravity", ctypes.c_int), ("backing_store", ctypes.c_int),
+        ("backing_planes", ctypes.c_ulong), ("backing_pixel", ctypes.c_ulong),
+        ("save_under", ctypes.c_int), ("colormap", ctypes.c_ulong),
+        ("map_installed", ctypes.c_int), ("map_state", ctypes.c_int),
+        ("all_event_masks", ctypes.c_long), ("your_event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long), ("override_redirect", ctypes.c_int),
+        ("screen", ctypes.c_void_p),
+    ]
+
+
+def focus_xid(display_name: str, xid: int) -> bool:
+    if not display_name or xid <= 0:
+        return False
+    try:
+        lib = ctypes.CDLL("libX11.so.6")
+        lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        lib.XOpenDisplay.restype = ctypes.c_void_p
+        lib.XSetInputFocus.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        lib.XFlush.argtypes = [ctypes.c_void_p]
+        lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        dpy = lib.XOpenDisplay(display_name.encode("utf-8"))
+        if not dpy:
+            return False
+        try:
+            lib.XSetInputFocus(dpy, int(xid), 1, 0)  # RevertToParent, CurrentTime
+            lib.XFlush(dpy)
+            return True
+        finally:
+            lib.XCloseDisplay(dpy)
+    except Exception:
+        return False
+
+
+def main() -> int:
+    if len(sys.argv) < 3:
+        return 2
+    swaysock, x11_disp = sys.argv[1], sys.argv[2]
+    proc = subprocess.Popen(
+        ["swaymsg", "-s", swaysock, "-m", "-t", "subscribe", '["window"]'],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    assert proc.stdout is not None
+    for raw in proc.stdout:
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            continue
+        if ev.get("change") != "focus":
+            continue
+        node = ev.get("container") or {}
+        xid = int(node.get("window") or 0)
+        if xid > 0:
+            focus_xid(x11_disp, xid)
+            time.sleep(0.01)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def write_focus_bridge_script(state_dir: Path) -> Path:
+    """Write the executable XWayland focus bridge helper into state_dir."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    script_path = state_dir / "focus-bridge.py"
+    script_path.write_text(generate_focus_bridge_script(), encoding="utf-8")
+    os.chmod(script_path, 0o755)
+    return script_path
 
 
 def generate_clipboard_bridge_script() -> str:
@@ -505,6 +650,13 @@ def cmd_start(args: argparse.Namespace) -> dict[str, Any]:
     kb_variant = _read_hypr_kb_opt(env, "input:kb_variant")
     kb_options = _read_hypr_kb_opt(env, "input:kb_options")
 
+    is_headless = bool(getattr(args, "headless", False))
+    bwrap_home = getattr(args, "bwrap_home", None)
+    if bwrap_home and app_cmd:
+        bh_path = Path(bwrap_home).expanduser().resolve()
+        bh_path.mkdir(parents=True, exist_ok=True)
+        app_cmd = shlex.join(build_bwrap_cmd(app_cmd, sandbox_home=bh_path))
+
     float_patterns = args.float_pattern if args.float_pattern is not None else list(DEFAULT_FLOAT_PATTERNS)
     sway_conf.write_text(
         generate_sway_config(
@@ -516,14 +668,20 @@ def cmd_start(args: argparse.Namespace) -> dict[str, Any]:
             width=args.width,
             height=args.height,
             float_patterns=float_patterns,
+            headless=is_headless,
         ),
         encoding="utf-8",
     )
 
     before_sockets = list_wayland_sockets(rt_dir)
     sway_env = env.copy()
-    sway_env["WLR_BACKENDS"] = "wayland"
-    sway_env["WLR_WL_OUTPUTS"] = "1"
+    if is_headless:
+        sway_env["WLR_BACKENDS"] = "headless"
+        sway_env["WLR_LIBINPUT_NO_DEVICES"] = "1"
+        sway_env["WLR_HEADLESS_OUTPUTS"] = "1"
+    else:
+        sway_env["WLR_BACKENDS"] = "wayland"
+        sway_env["WLR_WL_OUTPUTS"] = "1"
     sway_env.pop("SWAYSOCK", None)
 
     log_f = open(sway_log, "wb")
@@ -810,6 +968,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--height", type=int, default=None, help="Optional nested output height in pixels.")
     p_start.add_argument("--close-existing", action="store_true", help="Terminate existing matching host app processes before starting.")
     p_start.add_argument("--no-clipboard", action="store_true", help="Disable two-way Wayland clipboard sync.")
+    p_start.add_argument("--headless", action="store_true", help="Run offscreen headless Sway (WLR_BACKENDS=headless) with zero host windows.")
+    p_start.add_argument("--bwrap-home", default=None, help="Isolate --cmd inside bubblewrap with this directory mounted as HOME.")
     p_start.add_argument("--float-pattern", action="append", default=None, help="Regex for floating dialog/helper window titles (repeatable).")
     p_start.add_argument("--startup-timeout", type=float, default=8.0, help="Seconds to wait for nested Sway sockets (default: 8.0).")
 

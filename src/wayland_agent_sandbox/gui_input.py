@@ -15,10 +15,13 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import fcntl
 import json
 import os
 import shutil
+import struct
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -54,6 +57,140 @@ WTYPE_KEY_MAP: dict[str, str] = {
     "pageup": "Prior",
     "pagedown": "Next",
 }
+
+# Linux /dev/uinput ioctl & evdev constants for optional host-compositor absolute pointer fallback
+_UI_SET_EVBIT = 0x40045564
+_UI_SET_KEYBIT = 0x40045565
+_UI_SET_RELBIT = 0x40045566
+_UI_SET_ABSBIT = 0x40045567
+_UI_DEV_CREATE = 0x5501
+_UI_DEV_DESTROY = 0x5502
+_UI_DEV_SETUP = 0x405C5503
+_UI_ABS_SETUP = 0x401C5504
+_EV_SYN = 0x00
+_EV_KEY = 0x01
+_EV_REL = 0x02
+_EV_ABS = 0x03
+_SYN_REPORT = 0x00
+_REL_WHEEL = 0x08
+_ABS_X = 0x00
+_ABS_Y = 0x01
+_ABS_MAX = 65535
+_BUS_USB = 0x03
+BTN_LEFT = 0x110
+BTN_RIGHT = 0x111
+BTN_MIDDLE = 0x112
+
+
+class UInputPointer:
+    """Kernel /dev/uinput absolute pointer fallback when driving a host Wayland compositor directly."""
+
+    def __init__(self, screen_w: int, screen_h: int, *, device_name: str = "wayland-sandbox-uinput") -> None:
+        self.screen_w = max(1, int(screen_w))
+        self.screen_h = max(1, int(screen_h))
+        self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        try:
+            for ev in (_EV_KEY, _EV_ABS, _EV_REL):
+                fcntl.ioctl(self.fd, _UI_SET_EVBIT, ev)
+            for btn in (BTN_LEFT, BTN_RIGHT, BTN_MIDDLE):
+                fcntl.ioctl(self.fd, _UI_SET_KEYBIT, btn)
+            fcntl.ioctl(self.fd, _UI_SET_RELBIT, _REL_WHEEL)
+            fcntl.ioctl(self.fd, _UI_SET_ABSBIT, _ABS_X)
+            fcntl.ioctl(self.fd, _UI_SET_ABSBIT, _ABS_Y)
+            for code in (_ABS_X, _ABS_Y):
+                abs_setup = struct.pack("=H2x6i", code, 0, 0, _ABS_MAX, 0, 0, 0)
+                fcntl.ioctl(self.fd, _UI_ABS_SETUP, abs_setup)
+            name = device_name.encode("utf-8")[:79].ljust(80, b"\x00")
+            dev_setup = struct.pack("=4H80sI", _BUS_USB, 0x1234, 0x5678, 1, name, 0)
+            fcntl.ioctl(self.fd, _UI_DEV_SETUP, dev_setup)
+            fcntl.ioctl(self.fd, _UI_DEV_CREATE)
+            time.sleep(0.18)
+        except Exception:
+            os.close(self.fd)
+            raise
+
+    @staticmethod
+    def scale_abs(coord: int, extent: int) -> int:
+        clamped = max(0, min(max(1, extent) - 1, int(coord)))
+        return int(round((clamped / max(1, extent - 1)) * _ABS_MAX))
+
+    def _emit(self, ev_type: int, code: int, value: int) -> None:
+        now = time.time()
+        sec = int(now)
+        usec = int((now - sec) * 1_000_000)
+        os.write(self.fd, struct.pack("=qqHHi", sec, usec, ev_type, code, value))
+
+    def _syn(self) -> None:
+        self._emit(_EV_SYN, _SYN_REPORT, 0)
+
+    def move_abs(self, screen_x: int, screen_y: int) -> None:
+        self._emit(_EV_ABS, _ABS_X, self.scale_abs(screen_x, self.screen_w))
+        self._emit(_EV_ABS, _ABS_Y, self.scale_abs(screen_y, self.screen_h))
+        self._syn()
+
+    def button(self, btn_code: int, pressed: bool) -> None:
+        self._emit(_EV_KEY, btn_code, 1 if pressed else 0)
+        self._syn()
+
+    def wheel(self, delta: int) -> None:
+        self._emit(_EV_REL, _REL_WHEEL, int(delta))
+        self._syn()
+
+    def close(self) -> None:
+        try:
+            fcntl.ioctl(self.fd, _UI_DEV_DESTROY)
+        except OSError:
+            pass
+        os.close(self.fd)
+
+    def __enter__(self) -> "UInputPointer":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+
+def parse_tesseract_tsv(
+    tsv_text: str,
+    *,
+    offset_x: int = 0,
+    offset_y: int = 0,
+    scale: int = 1,
+    min_conf: float = 25.0,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Parse Tesseract TSV output into grouped lines and sandbox-relative word bounding boxes."""
+    eff_scale = max(1, int(scale))
+    words: list[dict[str, Any]] = []
+    lines_map: dict[tuple[str, str, str], list[str]] = {}
+    for row in tsv_text.splitlines()[1:]:
+        cols = row.split("\t")
+        if len(cols) < 12:
+            continue
+        txt = cols[11].strip()
+        if not txt:
+            continue
+        try:
+            conf = float(cols[10])
+        except ValueError:
+            conf = -1.0
+        if conf < float(min_conf):
+            continue
+        lx = int(cols[6]) // eff_scale + int(offset_x)
+        ly = int(cols[7]) // eff_scale + int(offset_y)
+        lw = max(1, int(cols[8]) // eff_scale)
+        lh = max(1, int(cols[9]) // eff_scale)
+        words.append(
+            {
+                "text": txt,
+                "x": lx + lw // 2,
+                "y": ly + lh // 2,
+                "box": [lx, ly, lw, lh],
+                "conf": round(conf, 1),
+            }
+        )
+        key = (cols[2], cols[3], cols[4])
+        lines_map.setdefault(key, []).append(txt)
+    return [" ".join(v) for v in lines_map.values()], words
 
 
 def get_active_sandbox(
@@ -604,6 +741,58 @@ def cmd_type(args: argparse.Namespace) -> dict[str, Any]:
     raise RuntimeError("Neither `wtype` nor a sandbox XWayland display is available for text injection.")
 
 
+def cmd_ocr(args: argparse.Namespace) -> dict[str, Any]:
+    """Capture a sandbox screenshot (optionally cropped) and extract word boxes via local Tesseract OCR."""
+    if not shutil.which("grim"):
+        raise RuntimeError("`grim` is not installed.")
+    if not shutil.which("tesseract"):
+        raise RuntimeError("`tesseract` is not installed.")
+    sb = get_active_sandbox(
+        state_dir=args.state_dir,
+        swaysock=args.swaysock,
+        wayland_display=args.wayland_display,
+    )
+    w, h = int(sb["width"]), int(sb["height"])
+    cx, cy, cw, ch = 0, 0, w, h
+    cmd = ["grim"]
+    if args.crop:
+        cx, cy, cw, ch = parse_crop(args.crop, w, h)
+        cmd.extend(["-g", f"{cx},{cy} {cw}x{ch}"])
+
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+        raw_path = Path(tf.name)
+    try:
+        cmd.append(str(raw_path))
+        proc = subprocess.run(cmd, env=sandbox_env(sb), capture_output=True, text=True, timeout=6.0, check=False)
+        if proc.returncode != 0 or not raw_path.exists():
+            raise RuntimeError(f"grim failed: {proc.stderr.strip()}")
+        tp = subprocess.run(
+            ["tesseract", str(raw_path), "stdout", "--psm", str(args.psm), "tsv"],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        if tp.returncode != 0:
+            raise RuntimeError(f"tesseract failed: {tp.stderr.strip()}")
+        lines, words = parse_tesseract_tsv(
+            tp.stdout,
+            offset_x=cx,
+            offset_y=cy,
+            scale=1,
+            min_conf=float(args.min_conf),
+        )
+        return {
+            "ok": True,
+            "wayland_display": sb["wayland_display"],
+            "region": {"x": cx, "y": cy, "width": cw, "height": ch},
+            "lines": lines,
+            "words": words[:120],
+        }
+    finally:
+        raw_path.unlink(missing_ok=True)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="wayland-sandbox-gui",
@@ -665,6 +854,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_type.add_argument("--select-all", action="store_true")
     p_type.add_argument("--enter", action="store_true")
 
+    p_ocr = sub.add_parser("ocr", help="Run local Tesseract OCR on the sandbox output or crop.")
+    _add_shared(p_ocr)
+    p_ocr.add_argument("--crop", default=None, help="Optional crop rectangle 'x,y,w,h'.")
+    p_ocr.add_argument("--psm", type=int, default=6, help="Tesseract page segmentation mode (default: 6).")
+    p_ocr.add_argument("--min-conf", type=float, default=25.0, help="Minimum OCR confidence threshold (default: 25.0).")
+
     return parser
 
 
@@ -681,6 +876,7 @@ def main(argv: list[str] | None = None) -> int:
             "scroll": cmd_scroll,
             "key": cmd_key,
             "type": cmd_type,
+            "ocr": cmd_ocr,
         }
         out = dispatch[args.subcommand](args)
         print(json.dumps(out, indent=2))
