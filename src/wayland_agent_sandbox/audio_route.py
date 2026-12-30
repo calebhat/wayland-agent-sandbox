@@ -189,11 +189,12 @@ def get_sink_input_ports(sink_name: str, in_ports: list[str]) -> tuple[str | Non
 
 def get_physical_sink(virtual_sink: str, preferred_sink: str | None = None) -> str | None:
     """Resolve the physical output sink (explicit override > default sink > first non-virtual sink)."""
-    sinks = [s for s in list_pactl_sinks() if s != virtual_sink]
+    excluded = {virtual_sink, "auto_null"}
+    sinks = [s for s in list_pactl_sinks() if s not in excluded]
     if preferred_sink and preferred_sink in sinks:
         return preferred_sink
     default_sink = run_cmd(["pactl", "get-default-sink"]).stdout.strip()
-    if default_sink and default_sink != virtual_sink and default_sink in sinks:
+    if default_sink and default_sink not in excluded and default_sink in sinks:
         return default_sink
     return sinks[0] if sinks else None
 
@@ -387,10 +388,10 @@ def apply_route(
 
 
 def decide_workspace_target(active_ws: str | None, sandbox_ws: str | None) -> str:
-    """Choose `speakers` when the user is viewing the sandbox workspace, else `sandbox`."""
-    if active_ws is not None and sandbox_ws is not None and str(active_ws) == str(sandbox_ws):
-        return "speakers"
-    return "sandbox"
+    """Choose `speakers` when viewing the sandbox workspace or when workspace state is indeterminate."""
+    if active_ws is not None and sandbox_ws is not None:
+        return "speakers" if str(active_ws) == str(sandbox_ws) else "sandbox"
+    return "speakers"
 
 
 def sync_route(

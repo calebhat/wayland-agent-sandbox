@@ -596,10 +596,81 @@ def _read_hypr_kb_opt(env: dict[str, str], opt: str) -> str:
     return ""
 
 
-def _app_process_running(app_id: str) -> bool:
+def _find_sandbox_app_pids(sb: dict[str, Any] | None, app_id: str) -> list[int]:
+    """Return PIDs scoped to this sandbox (matching WAYLAND_DISPLAY/SWAYSOCK or descendant of sandbox PID)."""
+    if not sb or not app_id:
+        return []
+    needle = app_id.lower()
+    want_wd = str(sb.get("wayland_display") or "").strip()
+    want_sock = str(sb.get("swaysock") or "").strip()
+    sb_pid = int(sb.get("pid") or 0)
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return []
+
+    ppid_map: dict[int, int] = {}
+    matched: list[int] = []
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == os.getpid():
+            continue
+        try:
+            stat_txt = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+            rp = stat_txt.rfind(")")
+            if rp > 0:
+                fields = stat_txt[rp + 2 :].split()
+                if len(fields) >= 2:
+                    ppid_map[pid] = int(fields[1])
+            cmdline = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+            if needle not in cmdline.lower():
+                continue
+            env_raw = (entry / "environ").read_bytes().decode("utf-8", errors="ignore")
+            env_items = set(env_raw.split("\x00"))
+            in_sb_env = (
+                (want_wd and f"WAYLAND_DISPLAY={want_wd}" in env_items)
+                or (want_sock and f"SWAYSOCK={want_sock}" in env_items)
+            )
+            if in_sb_env:
+                matched.append(pid)
+        except OSError:
+            continue
+
+    if matched or sb_pid <= 0:
+        return sorted(set(matched))
+
+    # Fallback: check process tree descendants of sb_pid whose cmdline matches app_id
+    descendants: set[int] = set()
+    frontier = [sb_pid]
+    while frontier:
+        cur = frontier.pop()
+        for child, parent in ppid_map.items():
+            if parent == cur and child not in descendants:
+                descendants.add(child)
+                frontier.append(child)
+    for pid in sorted(descendants):
+        try:
+            cmdline = (proc_root / str(pid) / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
+            if needle in cmdline.lower():
+                matched.append(pid)
+        except OSError:
+            continue
+    return sorted(set(matched))
+
+
+def _app_process_running(app_id: str, sb: dict[str, Any] | None = None) -> bool:
     if not app_id:
         return False
-    proc = subprocess.run(["pgrep", "-fi", app_id], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    if sb is not None:
+        return bool(_find_sandbox_app_pids(sb, app_id))
+    proc = subprocess.run(
+        ["pgrep", "-fi", app_id],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=3.0,
+        check=False,
+    )
     return proc.returncode == 0
 
 
@@ -832,7 +903,7 @@ def cmd_status(args: argparse.Namespace) -> dict[str, Any]:
         str(sb.get("hypr_address") or ""),
     )
     w, h = get_sway_output_size(sb["swaysock"]) if win_vis else (0, 0)
-    app_running = _app_process_running(app_id) if app_id else False
+    app_running = _app_process_running(app_id, sb=sb) if app_id else False
     clip_pid = int(sb.get("clipboard_pid") or 0)
     is_visible = bool(win_vis and w > 0 and h > 0)
     return {
@@ -868,7 +939,15 @@ def cmd_stop(args: argparse.Namespace) -> dict[str, Any]:
     if getattr(args, "kill_app", False):
         app_id = derive_app_id(sb.get("cmd") if sb else None, getattr(args, "app_id", None) or (sb.get("app_id") if sb else None))
         if app_id:
-            subprocess.run(["pkill", "-fi", app_id], check=False)
+            if sb:
+                for apid in _find_sandbox_app_pids(sb, app_id):
+                    try:
+                        os.kill(apid, signal.SIGTERM)
+                        terminated_pids.append(apid)
+                    except OSError:
+                        pass
+            else:
+                subprocess.run(["pkill", "-fi", app_id], timeout=3.0, check=False)
     get_state_file(state_dir).unlink(missing_ok=True)
     return {"ok": True, "stopped": True, "terminated_pids": terminated_pids}
 
@@ -889,7 +968,7 @@ def cmd_restore(args: argparse.Namespace) -> dict[str, Any]:
             str(sb.get("hypr_address") or ""),
         )
         w, h = get_sway_output_size(sb["swaysock"]) if win_vis else (0, 0)
-        app_ok = _app_process_running(app_id) if app_id else True
+        app_ok = _app_process_running(app_id, sb=sb) if app_id else True
         if win_vis and w > 0 and h > 0 and app_ok:
             ws = live_ws if live_ws is not None else sb.get("workspace", args.workspace)
             if args.focus and ws is not None:

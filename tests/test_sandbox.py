@@ -560,3 +560,66 @@ def test_headless_bwrap_alt_drag_focus_bridge_and_ocr(tmp_path: Path) -> None:
 
     ocr_args = gui_input.build_parser().parse_args(["ocr", "--crop", "10,20,300,100", "--psm", "7"])
     assert (ocr_args.subcommand, ocr_args.crop, ocr_args.psm) == ("ocr", "10,20,300,100", 7)
+
+
+def test_audio_route_excludes_auto_null_and_defaults_speakers() -> None:
+    def fake_run_cmd(cmd: list[str], env=None):
+        if cmd[:3] == ["pactl", "list", "short"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout="1\tagent_sandbox\tPipeWire\n2\tauto_null\tPipeWire\n3\talsa_output.speakers\tPipeWire\n",
+                stderr="",
+            )
+        if cmd[:2] == ["pactl", "get-default-sink"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="auto_null\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with mock.patch.object(audio_route, "run_cmd", side_effect=fake_run_cmd):
+        assert audio_route.get_physical_sink("agent_sandbox") == "alsa_output.speakers"
+
+    assert audio_route.decide_workspace_target(None, "2") == "speakers"
+    assert audio_route.decide_workspace_target("1", None) == "speakers"
+    assert audio_route.decide_workspace_target("1", "2") == "sandbox"
+    assert audio_route.decide_workspace_target("2", "2") == "speakers"
+
+
+def test_sandbox_scoped_process_check_and_safe_stop(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    rt_dir = tmp_path / "runtime"
+    rt_dir.mkdir()
+    swaysock = rt_dir / "sway-ipc.1000.5555.sock"
+    swaysock.write_text("", encoding="utf-8")
+    (rt_dir / "wayland-9").write_text("", encoding="utf-8")
+    sb = {
+        "pid": os.getpid(),
+        "clipboard_pid": 0,
+        "swaysock": str(swaysock),
+        "wayland_display": "wayland-9",
+        "workspace": "2",
+        "cmd": "my-daw",
+        "app_id": "my-daw",
+    }
+    sandbox.save_sandbox_state(sb, state_dir)
+
+    with (
+        mock.patch.object(sandbox, "_find_sandbox_app_pids", return_value=[]) as scoped_mock,
+        mock.patch.object(sandbox.subprocess, "run") as run_mock,
+    ):
+        assert sandbox._app_process_running("my-daw", sb=sb) is False
+        scoped_mock.assert_called_once_with(sb, "my-daw")
+        run_mock.assert_not_called()
+
+    # cmd_stop --kill-app uses sandbox-scoped PIDs rather than global pkill
+    killed: list[tuple[int, int]] = []
+    args = sandbox.build_parser().parse_args(["stop", "--kill-app", "--state-dir", str(state_dir)])
+    with (
+        mock.patch.object(sandbox, "load_sandbox_state", return_value=sb),
+        mock.patch.object(sandbox, "_find_sandbox_app_pids", return_value=[7777]),
+        mock.patch.object(sandbox.os, "kill", side_effect=lambda p, s: killed.append((p, s))),
+        mock.patch.object(sandbox.subprocess, "run") as run_mock,
+    ):
+        out = sandbox.cmd_stop(args)
+    assert out["ok"] is True
+    assert (7777, sandbox.signal.SIGTERM) in killed
+    run_mock.assert_not_called()
